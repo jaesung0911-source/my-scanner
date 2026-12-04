@@ -64,6 +64,15 @@
   .item .acts{display:flex;gap:6px;margin-top:auto;flex-wrap:wrap}
   .item .acts button{padding:7px 10px;font-size:13px}
   #viewPages img{display:block;width:100%;max-width:820px;margin:0 auto 14px;background:#fff;box-shadow:0 2px 12px rgba(0,0,0,.5)}
+  #after{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:flex-end;justify-content:center;z-index:8;padding:16px 16px calc(16px + env(safe-area-inset-bottom))}
+  #after[hidden]{display:none}
+  #after .box{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;width:100%;max-width:420px}
+  #after img{display:block;max-height:34vh;max-width:100%;margin:0 auto 12px;background:#fff;border-radius:6px;box-shadow:0 2px 10px rgba(0,0,0,.5)}
+  #after p{margin:0 0 12px;text-align:center;line-height:1.5}
+  #after .col{display:flex;flex-direction:column;gap:8px}#after .col button{padding:13px}
+  #after .row{display:flex;gap:8px}#after .row button{flex:1}
+  #autoBtn.sel{background:var(--acc);border-color:var(--acc);color:#fff}
+  header button{padding:8px 10px}
   @keyframes sp{to{transform:rotate(360deg)}}
 </style>
 </head>
@@ -72,17 +81,18 @@
 <!-- 홈: 페이지 목록 -->
 <section id="home">
   <header>
-    <h1>📄 내 스캐너</h1>
+    <h1 class="ell">📄 내 스캐너</h1>
     <span class="mut" id="count"></span>
     <select id="pageSize" title="PDF 용지">
       <option value="a4">A4</option>
       <option value="fit">원본 비율</option>
     </select>
     <button id="clearBtn" title="전체 삭제">🗑</button>
+    <button id="autoBtn" title="자동 인식 모드">⚡자동</button>
     <button id="libBtn" title="보관함">📚 <span id="libCount"></span></button>
   </header>
   <div class="scroll">
-    <div class="empty" id="empty"><b>문서를 촬영해 보세요</b><br>📷 바로 촬영하거나, 이미 찍어둔 사진을<br>🖼 사진 불러오기로 (여러 장 한 번에) 가져오면<br>자동으로 문서 영역을 찾아 반듯하게 펴고<br>그림자를 지워 깨끗한 스캔본으로 만들어요.</div>
+    <div class="empty" id="empty"><b>문서를 촬영해 보세요</b><br>📷 바로 촬영하거나, 이미 찍어둔 사진을<br>🖼 사진 불러오기로 (여러 장 한 번에) 가져오면<br>⚡자동 모드가 문서만 찾아 반듯하게 펴고<br>그림자를 지운 스캔본으로 바로 만들어요.</div>
     <div class="grid" id="pages"></div>
   </div>
   <div class="bar">
@@ -146,6 +156,15 @@
 </section>
 
 <div id="dlg" hidden><div class="box"><p id="dlgMsg"></p><div class="inrow" id="dlgInWrap" hidden><input id="dlgInput" type="text" autocomplete="off" spellcheck="false"><span>.pdf</span></div><div class="row"><button id="dlgCancel">취소</button><button id="dlgOk" class="primary">확인</button></div></div></div>
+<div id="after" hidden><div class="box">
+  <img id="afterImg" alt="">
+  <p id="afterMsg"></p>
+  <div class="col">
+    <button id="afPdf" class="primary">💾 바로 PDF로 저장</button>
+    <button id="afMore">➕ 한 장 더 추가</button>
+    <div class="row"><button id="afFix">✂ 수정</button><button id="afClose">닫기</button></div>
+  </div>
+</div></div>
 <div id="busy" hidden><div class="spin"></div><div id="busyMsg">처리 중…</div></div>
 
 <input type="file" id="camIn" accept="image/*" capture="environment" hidden>
@@ -307,6 +326,7 @@ function detectQuad(src) {
     x: Math.max(0, Math.min(src.width, p.x / sc)),
     y: Math.max(0, Math.min(src.height, p.y / sc))
   }));
+  q.found = true;
   return q;
 }
 
@@ -441,26 +461,58 @@ function renderHome() {
   show('home');
 }
 
+// 자동 모드: 문서를 찾아 바로 반듯하게 펴서 페이지로 추가 (설정은 휴대폰에 기억)
+let autoMode = true;
+try { autoMode = localStorage.getItem('scanner-auto') !== 'off'; } catch (e) { }
+function paintAuto() { $('#autoBtn').classList.toggle('sel', autoMode); $('#autoBtn').textContent = autoMode ? '⚡자동' : '✋수동'; }
+$('#autoBtn').onclick = () => {
+  autoMode = !autoMode; paintAuto();
+  try { localStorage.setItem('scanner-auto', autoMode ? 'on' : 'off'); } catch (e) { }
+  notice(autoMode ? '자동 모드: 사진을 찍으면 문서를 찾아 바로 스캔본으로 만들어요.' : '수동 모드: 사진마다 모서리를 직접 확인하고 필터를 고릅니다.');
+};
+paintAuto();
+
+let lastInput = null;
 async function handleFiles(input) {
   const files = [...input.files]; input.value = '';
   if (!files.length) return;
+  lastInput = input.id ? input : lastInput;
   busy(true, '사진 불러오는 중…'); await tick();
   try {
-    if (files.length === 1) {
+    if (files.length === 1 && !autoMode) {
       const src = await loadImage(files[0]);
       const page = { src, quad: detectQuad(src), filter: 'color', rot: 0 };
-      busy(false); openCrop(page, true);
-    } else {
-      for (let i = 0; i < files.length; i++) {
-        busy(true, `처리 중… ${i + 1} / ${files.length}`); await tick();
-        const src = await loadImage(files[i]);
-        const page = { src, quad: detectQuad(src), filter: 'color', rot: 0 };
-        processPage(page); pages.push(page);
-      }
-      renderHome();
+      busy(false); openCrop(page, true); return;
     }
-  } catch (e) { notice('이미지를 처리하지 못했습니다. ' + e.message); }
+    let added = [], missed = null;
+    for (let i = 0; i < files.length; i++) {
+      busy(true, files.length > 1 ? `문서 찾는 중… ${i + 1} / ${files.length}` : '문서 찾는 중…'); await tick();
+      const src = await loadImage(files[i]);
+      const quad = detectQuad(src), page = { src, quad, filter: 'color', rot: 0 };
+      if (!quad.found && files.length === 1) { missed = page; break; }
+      processPage(page); pages.push(page); added.push(page);
+    }
+    busy(false);
+    if (missed) { // 문서를 못 찾은 경우에만 직접 맞추기
+      await notice('문서 테두리를 찾지 못했어요. 파란 점을 끌어서 문서 모서리에 맞춰 주세요.\n(어두운 바탕 위에 종이를 놓고 찍으면 더 잘 찾아요)');
+      openCrop(missed, true); return;
+    }
+    renderHome();
+    if (autoMode && added.length) showAfter(added);
+  } catch (e) { busy(false); notice('이미지를 처리하지 못했습니다. ' + e.message); }
   finally { busy(false); }
+}
+function showAfter(added) {
+  const last = added[added.length - 1];
+  $('#afterImg').src = last.thumb;
+  $('#afterMsg').textContent = `${added.length > 1 ? added.length + '장을' : '문서를'} 스캔했어요 · 지금 ${pages.length}페이지`;
+  $('#afFix').hidden = added.length > 1;
+  $('#after').hidden = false;
+  const close = () => { $('#after').hidden = true; };
+  $('#afPdf').onclick = () => { close(); savePdf(); };
+  $('#afMore').onclick = () => { close(); (lastInput || $('#camIn')).click(); };
+  $('#afFix').onclick = () => { close(); const i = pages.indexOf(last); if (i >= 0) { pages.splice(i, 1); openEdit(last, true); } };
+  $('#afClose').onclick = close;
 }
 $('#camBtn').onclick = () => $('#camIn').click();
 $('#galBtn').onclick = () => $('#galIn').click();
