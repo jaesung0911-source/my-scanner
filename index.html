@@ -392,19 +392,50 @@ function enhance(src, mode, dark = 2) {
   ox.drawImage(src, 0, 0);
   if (mode === 'orig') return out;
   const id = ox.getImageData(0, 0, w, h), d = id.data;
-  // 종이 배경 밝기 추정: 격자 평균 → 최대값 필터(글자 제거) → 블러
-  const cell = Math.max(4, Math.round(Math.max(w, h) / 110));
+  // 종이 배경 밝기 추정
+  //  1) 격자 칸마다 "밝은 쪽 절반" 평균 → 글자 영향 제거
+  //  2) 주변보다 확실히 어두운 칸(사진·회색 박스 등)은 종이가 아니라고 보고 제외
+  //  3) 제외한 칸은 주변 종이 밝기로 채움 → 그림 영역이 하얗게 날아가지 않음
+  const cell = Math.max(4, Math.round(Math.max(w, h) / 90));
   const gw = Math.ceil(w / cell), gh = Math.ceil(h / cell), n = gw * gh;
-  const R = new Float32Array(n), G = new Float32Array(n), B = new Float32Array(n), C = new Float32Array(n);
+  const lum = (i) => 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+  const M = new Float32Array(n), C = new Float32Array(n);
+  for (let y = 0; y < h; y++) {
+    const gy = ((y / cell) | 0) * gw;
+    for (let x = 0; x < w; x++) { const gi = gy + ((x / cell) | 0); M[gi] += lum((y * w + x) * 4); C[gi]++; }
+  }
+  for (let i = 0; i < n; i++) { M[i] /= C[i]; C[i] = 0; }
+  const R = new Float32Array(n), G = new Float32Array(n), B = new Float32Array(n), L = new Float32Array(n);
   for (let y = 0; y < h; y++) {
     const gy = ((y / cell) | 0) * gw;
     for (let x = 0; x < w; x++) {
-      const i = (y * w + x) * 4, gi = gy + ((x / cell) | 0);
-      R[gi] += d[i]; G[gi] += d[i + 1]; B[gi] += d[i + 2]; C[gi]++;
+      const i = (y * w + x) * 4, gi = gy + ((x / cell) | 0), v = lum(i);
+      if (v >= M[gi]) { R[gi] += d[i]; G[gi] += d[i + 1]; B[gi] += d[i + 2]; L[gi] += v; C[gi]++; }
     }
   }
-  for (let i = 0; i < n; i++) { R[i] /= C[i]; G[i] /= C[i]; B[i] /= C[i]; }
-  for (const A of [R, G, B]) { morph(A, gw, gh, 3, true); morph(A, gw, gh, 1, false); boxBlur(A, gw, gh, 2); boxBlur(A, gw, gh, 1); }
+  for (let i = 0; i < n; i++) { const c = C[i] || 1; R[i] /= c; G[i] /= c; B[i] /= c; L[i] /= c; }
+  // 종이 칸 판정: 넓은 주변(약 ±12%)의 가장 밝은 값 대비 82% 이상
+  const Lmax = L.slice(); morph(Lmax, gw, gh, 10, true); boxBlur(Lmax, gw, gh, 3);
+  const mask = new Float32Array(n);
+  for (let i = 0; i < n; i++) mask[i] = L[i] >= 0.82 * Lmax[i] ? 1 : 0;
+  morph(mask, gw, gh, 1, false); // 그림 테두리 칸도 제외(경계 번짐 방지)
+  for (const A of [R, G, B]) {
+    // 정규화 합성곱으로 빈 칸 채우기 (반경을 늘려가며)
+    const F = new Float32Array(n), filled = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (mask[i]) { F[i] = A[i]; filled[i] = 1; }
+    for (let r = 2, left = n; left > 0 && r < Math.max(gw, gh) * 2; r *= 2) {
+      const num = new Float32Array(n), den = new Float32Array(n);
+      for (let i = 0; i < n; i++) if (mask[i]) { num[i] = A[i]; den[i] = 1; }
+      boxBlur(num, gw, gh, r); boxBlur(den, gw, gh, r); left = 0;
+      for (let i = 0; i < n; i++) if (!filled[i]) { if (den[i] > 1e-3) { F[i] = num[i] / den[i]; filled[i] = 1; } else left++; }
+    }
+    let any = false; for (let i = 0; i < n; i++) if (filled[i]) { any = true; break; }
+    if (!any) { // 종이 칸이 없으면(전체가 그림) 원래 방식
+      F.set(A); morph(F, gw, gh, 3, true);
+    }
+    boxBlur(F, gw, gh, 2); boxBlur(F, gw, gh, 2);
+    A.set(F);
+  }
   const bc = mk(gw, gh), bx = ctx(bc), bid = bx.createImageData(gw, gh);
   for (let i = 0; i < n; i++) { bid.data[i * 4] = R[i]; bid.data[i * 4 + 1] = G[i]; bid.data[i * 4 + 2] = B[i]; bid.data[i * 4 + 3] = 255; }
   bx.putImageData(bid, 0, 0);
