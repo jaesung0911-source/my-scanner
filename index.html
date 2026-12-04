@@ -323,7 +323,7 @@ function detectQuad(src) {
   const m = new Float32Array(N); for (let i = 0; i < N; i++) m[i] = g[i] > th ? 1 : 0;
   morph(m, w, h, 1, false); // 침식: 주변 밝은 물체와 분리
   // 가장 큰 밝은 덩어리
-  const lab = new Int32Array(N); let bestLab = 0, bestCnt = 0, L = 0; const st = [];
+  const lab = new Int32Array(N); let bestLab = 0, bestCnt = 0, L = 0; const st = [], comps = [];
   for (let i = 0; i < N; i++) {
     if (!m[i] || lab[i]) continue;
     L++; let cnt = 0; st.push(i); lab[i] = L;
@@ -335,10 +335,13 @@ function detectQuad(src) {
       if (py < h - 1 && m[p + w] && !lab[p + w]) { lab[p + w] = L; st.push(p + w); }
     }
     if (cnt > bestCnt) { bestCnt = cnt; bestLab = L; }
+    if (cnt >= N * 0.03) comps.push({ L, cnt });
   }
+  comps.sort((a, b) => b.cnt - a.cnt);
   // 후보 1: 밝기 덩어리로 찾은 4각형
-  const segQ = (() => {
-    if (!bestLab || bestCnt < N * 0.04) return null;
+  // (가장 큰 덩어리만이 아니라 큰 순서로 몇 개 — 흰 키보드·종이 조각이 더 커도 문서를 놓치지 않게)
+  const segQ = (bestLab, bestCnt) => {
+    if (!bestLab || bestCnt < N * 0.03) return null;
     const pts = [];
     for (let y = 0; y < h; y++) {
       let a = -1, b = -1;
@@ -353,11 +356,12 @@ function detectQuad(src) {
     q0 = refineQuad(lab, bestLab, w, h, q0) || q0;
     q0 = refineByEdges(gray, w, h, q0) || q0;
     return refineByEdges(gray, w, h, q0) || q0;
-  })();
+  };
   // 후보 2: 사진 속 곧은 테두리선(허프 변환)으로 만든 4각형들
   const E = edgeMap(gray, w, h);
   const cands = houghCandidates(E, w, h);
-  if (segQ) cands.push(segQ);
+  const segs = [];
+  for (const cp of comps.slice(0, 4)) { try { const sq = segQ(cp.L, cp.cnt); if (sq) { cands.push(sq); segs.push(sq); } } catch (e) { } }
   let q = null, bs = -1;
   // 점수 상위 후보들을 실제 종이 끝에 맞춰 다듬은 뒤 다시 비교
   const ranked = cands.map(c => ({ c, s: scoreQuad(c, E, gray, w, h, 5) })).sort((a, b) => b.s - a.s);
@@ -367,6 +371,7 @@ function detectQuad(src) {
     if (top.some(t => Math.max(...t.c.map((p, i) => Math.hypot(p.x - r.c[i].x, p.y - r.c[i].y))) < 6)) continue;
     top.push(r);
   }
+  for (const sq of segs) if (!top.some(t => t.c === sq)) top.push({ c: sq }); // 밝은 덩어리 후보는 항상 끝까지 비교
   const pool = [];
   for (const r of top) {
     let c2 = r.c, s1 = scoreQuad(c2, E, gray, w, h); pool.push({ c: c2, s: s1 });
@@ -539,6 +544,10 @@ function scoreQuad(q, E, gray, w, h, TOL = 2) {
   const cx = q.reduce((a, p) => a + p.x, 0) / 4, cy = q.reduce((a, p) => a + p.y, 0) / 4;
   const g = (x, y) => { x = Math.round(x); y = Math.round(y); return x < 0 || y < 0 || x >= w || y >= h ? NaN : gray[y * w + x]; };
   const sides = [];
+  // 종이 밝기 기준: 사각형 안쪽 격자 표본의 상위 15% 밝기
+  const [A0, B0, C0, D0] = q, at = (u, v) => { const tx = A0.x + (B0.x - A0.x) * u, ty = A0.y + (B0.y - A0.y) * u, bx = D0.x + (C0.x - D0.x) * u, by = D0.y + (C0.y - D0.y) * u; return g(tx + (bx - tx) * v, ty + (by - ty) * v); };
+  const grid = []; for (let i = 1; i < 12; i++) for (let j = 1; j < 12; j++) { const v = at(i / 12, j / 12); if (!isNaN(v)) grid.push(v); }
+  grid.sort((a, b) => a - b); const paperL = grid.length ? grid[Math.floor(grid.length * 0.85)] : 255;
   for (let k = 0; k < 4; k++) {
     const P = q[k], Q = q[(k + 1) % 4], len = Math.hypot(Q.x - P.x, Q.y - P.y); if (len < 8) return 0;
     let nx = -(Q.y - P.y) / len, ny = (Q.x - P.x) / len;
@@ -568,7 +577,21 @@ function scoreQuad(q, E, gray, w, h, TOL = 2) {
       if (c > 8 && c2 > 5) pos++; else if (c < -8 && c2 < -5) neg++;
     }
     const f = Math.max(pos, neg) / S, bd = bn ? Math.abs(bin - bout) / bn : 0;
-    sides.push(f * (pos >= neg ? 1 : 0.6) * (0.75 + 0.25 * Math.min(1, bd / 12)));
+    // 안쪽 여백 검사: 종이라면 테두리 바로 안쪽은 종이 밝기의 매끈한 여백 (책상·키보드·물건이 들어 있으면 감점)
+    const Mo = { x: (q[(k + 2) % 4].x + q[(k + 3) % 4].x) / 2, y: (q[(k + 2) % 4].y + q[(k + 3) % 4].y) / 2 }, depthRef = Math.abs((Mo.x - P.x) * nx + (Mo.y - P.y) * ny); // 마주보는 변까지 거리
+    let mOk = 0, mN = 0, hf = 0, hn = 0;
+    for (const dd of (TOL > 2 ? [] : [0.015, 0.025])) {
+      const dep = Math.max(dd < 0.02 ? 4 : 6, depthRef * dd); let prev = NaN;
+      for (let si = 0; si < 50; si++) {
+        const t = 0.08 + 0.84 * si / 49, v = g(P.x + (Q.x - P.x) * t - nx * dep, P.y + (Q.y - P.y) * t - ny * dep);
+        if (isNaN(v)) { prev = NaN; continue; }
+        mN++; if (v >= paperL * 0.82) mOk++;
+        if (!isNaN(prev)) { hf += Math.abs(v - prev); hn++; } prev = v;
+      }
+    }
+    const mFrac = mN ? mOk / mN : 1, hfm = hn ? hf / hn : 0;
+    const mFac = (0.55 + 0.45 * Math.max(0, Math.min(1, (mFrac - 0.45) / 0.4))) * (hfm > 18 ? 0.6 : hfm > 7 ? 1 - 0.4 * (hfm - 7) / 11 : 1);
+    sides.push(f * (pos >= neg ? 1 : 0.6) * (0.75 + 0.25 * Math.min(1, bd / 12)) * mFac);
   }
   if (window.__dbgScore) scoreQuad.last = sides;
   const mean = sides.reduce((a, b) => a + b, 0) / 4, mn = Math.min(...sides);
@@ -812,7 +835,9 @@ function enhance(src, mode, dark = 2) {
   const Lmax = L.slice(); morph(Lmax, gw, gh, 10, true); boxBlur(Lmax, gw, gh, 3);
   // 넓은 어두운 영역(검은 상자·사진) 한가운데는 주변 최댓값도 어두워서 종이로 오인됨 → 전체 종이 밝기 대비 너무 어두운 칸은 제외
   const Ls = Array.from(L).sort((a, b) => a - b), paperL = Ls[Math.floor(Ls.length * 0.9)], minL = paperL * 0.45;
-  const isPaper = i => L[i] >= 0.82 * Lmax[i] && L[i] >= minL;
+  // 가까운 주변(약 ±3칸)보다 살짝이라도 어두운 칸(표 머리글의 옅은 회색·하늘색 음영 등)도 종이에서 제외 → 음영이 하얗게 지워지지 않음
+  const Lnear = L.slice(); morph(Lnear, gw, gh, 3, true);
+  const isPaper = i => L[i] >= 0.82 * Lmax[i] && L[i] >= minL && L[i] >= 0.955 * Lnear[i];
   const mask = new Float32Array(n);
   for (let i = 0; i < n; i++) mask[i] = isPaper(i) ? 1 : 0;
   // 색이 있는 칸(형광펜, 컬러 로고, 연한 색 배경 등)도 종이가 아님 → 하얗게 지워지지 않고 색이 남음
@@ -880,15 +905,15 @@ function enhance(src, mode, dark = 2) {
       let r = tone(Rr[j] + dl), g = tone(Rg[j] + dl), b = tone(Rb[j] + dl);
       // 채도: 뚜렷한 색은 더 선명하게, 거의 무채색(검정·회색 글자/그림)은 색 끼임 없이 중립으로
       const l = (r + g + b) / 3, c0 = Math.max(r, g, b) - Math.min(r, g, b);
-      const sat = c0 < 14 ? 0.5 : c0 < 40 ? 0.5 + (c0 - 14) / 26 * 0.95 : 1.45;
+      const sat = c0 < 14 ? 0.6 : c0 < 40 ? 0.6 + (c0 - 14) / 26 * 0.65 : 1.25;
       r = l + (r - l) * sat; g = l + (g - l) * sat; b = l + (b - l) * sat;
       // 거의 흰 종이에 남은 회색 잡티 → 순백 (색 있는 부분은 그대로)
       const sp = Math.max(r, g, b) - Math.min(r, g, b);
-      if (l > 222 && sp < 22) { const t = Math.min(1, (l - 222) / 20) * (1 - sp / 22); r += (255 - r) * t; g += (255 - g) * t; b += (255 - b) * t; }
+      if (l > 240 && sp < 12) { const t = Math.min(1, (l - 240) / 10) * (1 - sp / 12); r += (255 - r) * t; g += (255 - g) * t; b += (255 - b) * t; }
       d[i] = r; d[i + 1] = g; d[i + 2] = b;
     } else {
       let v = tone(Ly[j] + dl);
-      if (mode !== 'bw' && v > 222) v += (255 - v) * Math.min(1, (v - 222) / 20);
+      if (mode !== 'bw' && v > 240) v += (255 - v) * Math.min(1, (v - 240) / 10);
       d[i] = d[i + 1] = d[i + 2] = v;
     }
   }
@@ -897,10 +922,13 @@ function enhance(src, mode, dark = 2) {
   //  (가장자리까지 꽉 찬 그림처럼 안쪽으로 길게 이어지는 건 건드리지 않음)
   {
     const m = Math.max(4, Math.round(Math.max(w, h) * 0.015)), L2 = i => 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const S2 = i => Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]);
+    // 어둡거나(그림자·검은 바닥) 색이 있는(나무 책상 등) 띠를 배경으로 봄
+    const bgLike = (i, start) => start ? (L2(i) < 200 || S2(i) > 30) : (L2(i) < 235 || S2(i) > 22);
     const clean = (len, at, depth) => {
       for (let t = 0; t < len; t++) {
-        if (L2(at(t, 0)) >= 200) continue;
-        let k = 0; while (k < m && L2(at(t, k)) < 235) k++;
+        if (!bgLike(at(t, 0), true)) continue;
+        let k = 0; while (k < m && bgLike(at(t, k), false)) k++;
         if (k >= m) continue;
         for (let j = 0; j < k + 1; j++) { const i = at(t, j); d[i] = d[i + 1] = d[i + 2] = 255; }
       }
