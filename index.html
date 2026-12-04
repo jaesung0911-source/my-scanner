@@ -184,8 +184,8 @@
    - 여러 페이지를 PDF로 저장·공유
    ========================================================= */
 const $ = s => document.querySelector(s);
-const MAX_SRC = 2600;   // 원본 사진 최대 변 길이(px)
-const MAX_OUT = 2480;   // 결과 페이지 최대 변 길이(px) ≈ A4 300dpi 수준
+const MAX_SRC = 4000;   // 원본 사진 최대 변 길이(px)
+const MAX_OUT = 3200;   // 결과 페이지 최대 변 길이(px) ≈ A4 300dpi 수준
 const pages = [];
 let cur = null;
 // 진하기 기본값(마지막으로 고른 값을 기억)
@@ -280,7 +280,7 @@ function hullToQuad(H) { // 볼록 다각형을 면적 손실이 가장 적게 4
 
 /* ---------------- 1) 문서 모서리 자동 감지 ---------------- */
 function detectQuad(src) {
-  const sc = Math.min(1, 420 / Math.max(src.width, src.height));
+  const sc = Math.min(1, 720 / Math.max(src.width, src.height));
   const w = Math.max(8, Math.round(src.width * sc)), h = Math.max(8, Math.round(src.height * sc));
   const c = mk(w, h), x = ctx(c); x.drawImage(src, 0, 0, w, h);
   const d = x.getImageData(0, 0, w, h).data;
@@ -291,6 +291,9 @@ function detectQuad(src) {
     const mx = Math.max(r, gg, b), mn = Math.min(r, gg, b);
     g[j] = 0.299 * r + 0.587 * gg + 0.114 * b - 0.7 * (mx - mn);
   }
+  const gray = new Float32Array(w * h);
+  for (let i = 0, j = 0; j < gray.length; i += 4, j++) gray[j] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+  boxBlur(gray, w, h, 1);
   boxBlur(g, w, h, 2);
   // Otsu 임계값
   const hist = new Float64Array(256);
@@ -329,12 +332,140 @@ function detectQuad(src) {
   if (hull.length < 4) return fullQuad(src, 0.04);
   let q = hullToQuad(hull);
   if (polyArea(q) < N * 0.1) return fullQuad(src, 0.04);
-  q = orderQuad(q).map(p => ({
+  q = orderQuad(q);
+  q = refineQuad(lab, bestLab, w, h, q) || q;
+  q = refineByEdges(gray, w, h, q) || q;
+  q = refineByEdges(gray, w, h, q) || q;
+  { const q2 = refineByEdges(gray, w, h, q, 0.025); if (q2) q = q2; } // 한 번 더 좁은 범위로 다듬기
+  q = q.map(p => ({
     x: Math.max(0, Math.min(src.width, p.x / sc)),
     y: Math.max(0, Math.min(src.height, p.y / sc))
   }));
   q.found = true;
   return q;
+}
+
+// 직선 맞추기(이상치 제거 반복)
+function fitLine(xs, ys) {
+  let line = null;
+  for (let it = 0; it < 4; it++) {
+    if (xs.length < 10) break;
+    let mx = 0, my = 0; for (let i = 0; i < xs.length; i++) { mx += xs[i]; my += ys[i]; } mx /= xs.length; my /= xs.length;
+    let sxx = 0, syy = 0, sxy = 0;
+    for (let i = 0; i < xs.length; i++) { const a = xs[i] - mx, b = ys[i] - my; sxx += a * a; syy += b * b; sxy += a * b; }
+    const th = 0.5 * Math.atan2(2 * sxy, sxx - syy), ux = Math.cos(th), uy = Math.sin(th);
+    line = { x: mx, y: my, ux, uy, n: xs.length };
+    const res = xs.map((x, i) => Math.abs((x - mx) * -uy + (ys[i] - my) * ux));
+    const med = res.slice().sort((a, b) => a - b)[res.length >> 1], cut = Math.max(1.0, med * 2.5);
+    const nx = [], ny = []; res.forEach((r, i) => { if (r <= cut) { nx.push(xs[i]); ny.push(ys[i]); } });
+    if (nx.length === xs.length) break;
+    xs = nx; ys = ny;
+  }
+  return line;
+}
+function intersectLines(lines, q, w, h) {
+  const diag = Math.hypot(w, h), out = [];
+  for (let k = 0; k < 4; k++) {
+    const A = lines[(k + 3) % 4], B = lines[k];
+    const den = A.ux * B.uy - A.uy * B.ux;
+    if (Math.abs(den) < 0.2) return null;
+    const t = ((B.x - A.x) * B.uy - (B.y - A.y) * B.ux) / den;
+    const p = { x: A.x + A.ux * t, y: A.y + A.uy * t };
+    if (p.x < -w * 0.05 || p.y < -h * 0.05 || p.x > w * 1.05 || p.y > h * 1.05) return null;
+    if (Math.hypot(p.x - q[k].x, p.y - q[k].y) > diag * 0.1) return null;
+    out.push(p);
+  }
+  return out;
+}
+// 각 변을 따라 여러 지점에서 바깥쪽으로 밝기 단면을 훑어 "안쪽은 밝고 바깥은 어두운" 경계(종이 끝)를 찾음
+// → 그림자 때문에 밝기 기준으로 잘못 잡힌 변도 실제 종이 가장자리로 바로잡음
+function refineByEdges(gray, w, h, q, bandFrac = 0.06) {
+  const diag = Math.hypot(w, h), band = Math.max(8, Math.round(diag * bandFrac)), win = 5, NS = 90;
+  const cx = q.reduce((a, p) => a + p.x, 0) / 4, cy = q.reduce((a, p) => a + p.y, 0) / 4;
+  const at = (x, y) => { x = x | 0; y = y | 0; return x < 0 || y < 0 || x >= w || y >= h ? NaN : gray[y * w + x]; };
+  const lines = [];
+  for (let k = 0; k < 4; k++) {
+    const P = q[k], Q = q[(k + 1) % 4], len = Math.hypot(Q.x - P.x, Q.y - P.y);
+    if (len < 10) return null;
+    const dx = (Q.x - P.x) / len, dy = (Q.y - P.y) / len;
+    let nx = -dy, ny = dx; const mx = (P.x + Q.x) / 2, my = (P.y + Q.y) / 2;
+    if ((mx - cx) * nx + (my - cy) * ny < 0) { nx = -nx; ny = -ny; } // 바깥 방향
+    const xs = [], ys = [];
+    for (let si = 0; si < NS; si++) {
+      const t = 0.08 + 0.84 * si / (NS - 1), bx = P.x + (Q.x - P.x) * t, by = P.y + (Q.y - P.y) * t;
+      let best = -1e9, bo = 0, prof = [];
+      for (let o = -band - win; o <= band + win; o++) prof.push(at(bx + nx * o, by + ny * o));
+      for (let o = -band; o <= band; o++) {
+        const c = o + band + win; let sin = 0, sout = 0, ok = true;
+        for (let j = 1; j <= win; j++) { const a = prof[c - j], b = prof[c + j]; if (isNaN(a) || isNaN(b)) { ok = false; break; } sin += a; sout += b; }
+        if (!ok) continue;
+        const sc = (sin - sout) / win;
+        if (sc > best) { best = sc; bo = o; }
+      }
+      if (best > 18) { xs.push(bx + nx * (bo + 0.5)); ys.push(by + ny * (bo + 0.5)); }
+    }
+    const line = fitLine(xs, ys);
+    if (!line || line.n < NS * 0.3) return null;
+    lines.push(line);
+  }
+  const out = intersectLines(lines, q, w, h);
+  if (!out || polyArea(out) < polyArea(q) * 0.7) return null;
+  return out;
+}
+
+// 대략 찾은 4각형의 각 변 근처 테두리 점들로 직선을 맞추고, 직선끼리 만나는 점을 모서리로 삼음
+// → 둥근 볼록껍질 대신 종이의 실제 곧은 가장자리를 따라 정확한 꼭짓점을 얻음
+function refineQuad(lab, L, w, h, q) {
+  const bx = [], by = [];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x; if (lab[i] !== L) continue;
+    if (x === 0 || y === 0 || x === w - 1 || y === h - 1) continue; // 사진 가장자리에 닿은 부분은 종이 테두리가 아님
+    if (lab[i - 1] !== L || lab[i + 1] !== L || lab[i - w] !== L || lab[i + w] !== L) { bx.push(x + 0.5); by.push(y + 0.5); }
+  }
+  const cx = q.reduce((a, p) => a + p.x, 0) / 4, cy = q.reduce((a, p) => a + p.y, 0) / 4;
+  const diag = Math.hypot(w, h), lines = [];
+  for (let k = 0; k < 4; k++) {
+    const P = q[k], Q = q[(k + 1) % 4], len = Math.hypot(Q.x - P.x, Q.y - P.y);
+    if (len < 10) return null;
+    const dx = (Q.x - P.x) / len, dy = (Q.y - P.y) / len, tol = Math.max(4, diag * 0.03);
+    let xs = [], ys = [];
+    for (let i = 0; i < bx.length; i++) {
+      const vx = bx[i] - P.x, vy = by[i] - P.y, t = (vx * dx + vy * dy) / len, dn = Math.abs(vx * -dy + vy * dx);
+      if (t > 0.1 && t < 0.9 && dn < tol) { xs.push(bx[i]); ys.push(by[i]); }
+    }
+    let line = null;
+    for (let it = 0; it < 3; it++) {
+      if (xs.length < 12) break;
+      let mx = 0, my = 0; for (let i = 0; i < xs.length; i++) { mx += xs[i]; my += ys[i]; } mx /= xs.length; my /= xs.length;
+      let sxx = 0, syy = 0, sxy = 0;
+      for (let i = 0; i < xs.length; i++) { const a = xs[i] - mx, b = ys[i] - my; sxx += a * a; syy += b * b; sxy += a * b; }
+      const th = 0.5 * Math.atan2(2 * sxy, sxx - syy), ux = Math.cos(th), uy = Math.sin(th);
+      line = { x: mx, y: my, ux, uy };
+      const res = xs.map((x, i) => Math.abs((x - mx) * -uy + (ys[i] - my) * ux));
+      const med = res.slice().sort((a, b) => a - b)[res.length >> 1], cut = Math.max(1.2, med * 2.5);
+      const nx = [], ny = []; res.forEach((r, i) => { if (r <= cut) { nx.push(xs[i]); ny.push(ys[i]); } });
+      xs = nx; ys = ny;
+    }
+    if (!line) { line = { x: P.x, y: P.y, ux: dx, uy: dy }; }
+    else { // 침식으로 줄어든 만큼 바깥쪽으로 이동
+      let nx = -line.uy, ny = line.ux; if ((line.x - cx) * nx + (line.y - cy) * ny < 0) { nx = -nx; ny = -ny; }
+      line.x += nx * 1.0; line.y += ny * 1.0;
+    }
+    lines.push(line);
+  }
+  const out = [];
+  for (let k = 0; k < 4; k++) {
+    const A = lines[(k + 3) % 4], B = lines[k];
+    const den = A.ux * B.uy - A.uy * B.ux;
+    if (Math.abs(den) < 0.2) return null; // 거의 평행하면 포기
+    const t = ((B.x - A.x) * B.uy - (B.y - A.y) * B.ux) / den;
+    const p = { x: A.x + A.ux * t, y: A.y + A.uy * t };
+    if (p.x < -w * 0.05 || p.y < -h * 0.05 || p.x > w * 1.05 || p.y > h * 1.05) return null;
+    if (Math.hypot(p.x - q[k].x, p.y - q[k].y) > diag * 0.08) return null; // 대략값과 너무 다르면 포기
+    out.push(p);
+  }
+  if (polyArea(out) < polyArea(q) * 0.85) return null;
+  return out;
 }
 
 /* ---------------- 2) 원근 보정 (호모그래피) ---------------- */
@@ -356,9 +487,39 @@ function solveHomography(from, to) { // from(결과 좌표) → to(원본 좌표
   }
   return B.map((b, i) => b / A[i][i]);
 }
+let snapA4 = true;
+try { snapA4 = localStorage.getItem('scanner-a4') !== 'off'; } catch (e) { }
+// 사각형 종이를 비스듬히 찍은 4점에서 실제 가로/세로 비율 계산 (Zhang & He 방식, 초점거리 자동 추정)
+function trueAspect(Q, iw, ih) {
+  const u0 = iw / 2, v0 = ih / 2;
+  const m = [Q[0], Q[1], Q[3], Q[2]].map(p => [p.x - u0, p.y - v0, 1]); // m1=좌상, m2=우상, m3=좌하, m4=우하
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const c14 = cross(m[0], m[3]);
+  const k2 = dot(c14, m[2]) / dot(cross(m[1], m[3]), m[2]);
+  const k3 = dot(c14, m[1]) / dot(cross(m[2], m[3]), m[1]);
+  if (!isFinite(k2) || !isFinite(k3)) return null;
+  const n2 = m[1].map((v, i) => k2 * v - m[0][i]), n3 = m[2].map((v, i) => k3 * v - m[0][i]);
+  let f2 = -(n2[0] * n3[0] + n2[1] * n3[1]) / (n2[2] * n3[2]);
+  const maxF = Math.max(iw, ih) * 4, minF = Math.max(iw, ih) * 0.4;
+  let r;
+  if (isFinite(f2) && f2 > minF * minF && f2 < maxF * maxF) {
+    r = Math.sqrt((n2[0] ** 2 + n2[1] ** 2 + f2 * n2[2] ** 2) / (n3[0] ** 2 + n3[1] ** 2 + f2 * n3[2] ** 2));
+  } else { // 원근이 약하면 일반 휴대폰 화각(초점거리 ≈ 긴 변 길이)으로 계산
+    f2 = Math.max(iw, ih) ** 2;
+    r = Math.sqrt((n2[0] ** 2 + n2[1] ** 2 + f2 * n2[2] ** 2) / (n3[0] ** 2 + n3[1] ** 2 + f2 * n3[2] ** 2));
+  }
+  return isFinite(r) && r > 0.2 && r < 5 ? r : null;
+}
 function warp(src, quad) {
   const [tl, tr, br, bl] = orderQuad(quad);
   let W = Math.max(dist(tl, tr), dist(bl, br)), H = Math.max(dist(tl, bl), dist(tr, br));
+  // 원근을 고려한 실제 가로:세로 비율 추정 → A4에 가까우면 정확히 A4(1:1.414)로 맞춤
+  let ratio = trueAspect([tl, tr, br, bl], src.width, src.height) || W / H;
+  const long = Math.max(ratio, 1 / ratio);
+  if (snapA4 && long > 1.30 && long < 1.55) ratio = ratio >= 1 ? Math.SQRT2 : 1 / Math.SQRT2;
+  const size = Math.max(W, H);
+  if (ratio >= 1) { W = size; H = size / ratio; } else { H = size; W = size * ratio; }
   const s = Math.min(1, MAX_OUT / Math.max(W, H));
   W = Math.max(1, Math.round(W * s)); H = Math.max(1, Math.round(H * s));
   const [a, b, c, d, e, f, g, h] = solveHomography([[0, 0], [W, 0], [W, H], [0, H]], [tl, tr, br, bl]);
@@ -466,10 +627,30 @@ function enhance(src, mode, dark = 2) {
       d[i] = d[i + 1] = d[i + 2] = tone(lr);
     }
   }
+  if (mode !== 'bw') sharpen(d, w, h, 0.7);
   ox.putImageData(id, 0, 0);
   return out;
 }
 
+// 글자를 또렷하게: 언샤프 마스크(3x3)
+function sharpen(d, w, h, amt) {
+  const src = new Uint8ClampedArray(d), row = new Uint16Array(w * 3 * 3);
+  const hs = new Uint16Array(w * h * 3);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4, l = x > 0 ? i - 4 : i, r = x < w - 1 ? i + 4 : i, o = (y * w + x) * 3;
+    hs[o] = src[l] + src[i] + src[r]; hs[o + 1] = src[l + 1] + src[i + 1] + src[r + 1]; hs[o + 2] = src[l + 2] + src[i + 2] + src[r + 2];
+  }
+  for (let y = 0; y < h; y++) {
+    const up = (y > 0 ? y - 1 : y) * w * 3, dn = (y < h - 1 ? y + 1 : y) * w * 3, me = y * w * 3;
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4, o = x * 3;
+      for (let k = 0; k < 3; k++) {
+        const blur = (hs[up + o + k] + hs[me + o + k] + hs[dn + o + k]) / 9;
+        d[i + k] = src[i + k] + amt * (src[i + k] - blur);
+      }
+    }
+  }
+}
 function rotateCanvas(c, deg) {
   deg = ((deg % 360) + 360) % 360; if (!deg) return c;
   const sw = deg % 180 !== 0, o = mk(sw ? c.height : c.width, sw ? c.width : c.height), x = o.getContext('2d');
@@ -700,7 +881,7 @@ $('#editDelete').onclick = async () => {
 };
 
 /* ---------------- 4) PDF 만들기 (직접 생성) ---------------- */
-async function jpegBytes(c, q = 0.85) {
+async function jpegBytes(c, q = 0.9) {
   const b = await new Promise(r => c.toBlob(r, 'image/jpeg', q));
   return new Uint8Array(await b.arrayBuffer());
 }

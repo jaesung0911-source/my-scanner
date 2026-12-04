@@ -1,5 +1,5 @@
 // 내 스캐너 - 오프라인 실행용 서비스워커
-const CACHE = 'my-scanner-v4';
+const CACHE = 'my-scanner-v5';
 const FILES = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))); self.skipWaiting(); });
 self.addEventListener('activate', e => {
