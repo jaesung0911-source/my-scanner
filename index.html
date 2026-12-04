@@ -325,28 +325,242 @@ function detectQuad(src) {
     }
     if (cnt > bestCnt) { bestCnt = cnt; bestLab = L; }
   }
-  if (!bestLab || bestCnt < N * 0.04) return fullQuad(src, 0.04);
-  const pts = [];
-  for (let y = 0; y < h; y++) {
-    let a = -1, b = -1;
-    for (let xx = 0; xx < w; xx++) if (lab[y * w + xx] === bestLab) { if (a < 0) a = xx; b = xx; }
-    if (a >= 0) { pts.push({ x: a - 0.5, y }); pts.push({ x: b + 1.5, y }); }
+  // 후보 1: 밝기 덩어리로 찾은 4각형
+  const segQ = (() => {
+    if (!bestLab || bestCnt < N * 0.04) return null;
+    const pts = [];
+    for (let y = 0; y < h; y++) {
+      let a = -1, b = -1;
+      for (let xx = 0; xx < w; xx++) if (lab[y * w + xx] === bestLab) { if (a < 0) a = xx; b = xx; }
+      if (a >= 0) { pts.push({ x: a - 0.5, y }); pts.push({ x: b + 1.5, y }); }
+    }
+    const hull = convexHull(pts);
+    if (hull.length < 4) return null;
+    let q0 = hullToQuad(hull);
+    if (polyArea(q0) < N * 0.05) return null;
+    q0 = orderQuad(q0);
+    q0 = refineQuad(lab, bestLab, w, h, q0) || q0;
+    q0 = refineByEdges(gray, w, h, q0) || q0;
+    return refineByEdges(gray, w, h, q0) || q0;
+  })();
+  // 후보 2: 사진 속 곧은 테두리선(허프 변환)으로 만든 4각형들
+  const E = edgeMap(gray, w, h);
+  const cands = houghCandidates(E, w, h);
+  if (segQ) cands.push(segQ);
+  let q = null, bs = -1;
+  // 점수 상위 후보들을 실제 종이 끝에 맞춰 다듬은 뒤 다시 비교
+  const ranked = cands.map(c => ({ c, s: scoreQuad(c, E, gray, w, h, 5) })).sort((a, b) => b.s - a.s);
+  const top = [];
+  for (const r of ranked) {
+    if (top.length >= 16) break;
+    if (top.some(t => Math.max(...t.c.map((p, i) => Math.hypot(p.x - r.c[i].x, p.y - r.c[i].y))) < 6)) continue;
+    top.push(r);
   }
-  const hull = convexHull(pts);
-  if (hull.length < 4) return fullQuad(src, 0.04);
-  let q = hullToQuad(hull);
-  if (polyArea(q) < N * 0.05) return fullQuad(src, 0.04);
-  q = orderQuad(q);
-  q = refineQuad(lab, bestLab, w, h, q) || q;
-  q = refineByEdges(gray, w, h, q) || q;
-  q = refineByEdges(gray, w, h, q) || q;
-  { const q2 = refineByEdges(gray, w, h, q, 0.025); if (q2) q = q2; } // 한 번 더 좁은 범위로 다듬기
-  q = q.map(p => ({
-    x: Math.max(0, Math.min(src.width, p.x / sc)),
-    y: Math.max(0, Math.min(src.height, p.y / sc))
-  }));
+  const pool = [];
+  for (const r of top) {
+    let c2 = r.c, s1 = scoreQuad(c2, E, gray, w, h); pool.push({ c: c2, s: s1 });
+    for (const band of [0, 0.03, 0.015]) {
+      const q2 = band ? refineByEdges(gray, w, h, c2, band) : snapQuad(c2, E, w, h, 7); if (!q2) continue;
+      const s2 = scoreQuad(q2, E, gray, w, h); if (s2 < s1 * 0.98) continue;
+      c2 = q2; s1 = s2; pool.push({ c: c2, s: s1 });
+    }
+  }
+  // 테두리가 거의 똑같이 또렷한 후보가 여럿이면, 가장 큰 것(= 종이 전체, 안쪽 표·상자가 아님)을 고름
+  for (const r of pool) if (r.s > bs) bs = r.s;
+  let ba = -1;
+  for (const r of pool) { if (r.s < bs * 0.88) continue; const A = polyArea(r.c); if (A > ba) { ba = A; q = r.c; } }
+  if (!q || bs < 0.22) return fullQuad(src, 0.04);
+  q = q.map(p => ({ x: p.x / sc, y: p.y / sc }));
+  // 고해상도에서 네 변을 실제 종이 끝에 정밀하게 붙임 → 테두리가 깔끔하게
+  try {
+    const s3 = Math.min(1, 1800 / Math.max(src.width, src.height));
+    if (s3 > sc * 1.3) {
+      const W3 = Math.round(src.width * s3), H3 = Math.round(src.height * s3), c3 = mk(W3, H3), x3 = ctx(c3);
+      x3.drawImage(src, 0, 0, W3, H3);
+      const d3 = x3.getImageData(0, 0, W3, H3).data, g3 = new Float32Array(W3 * H3);
+      for (let i = 0, j = 0; j < g3.length; i += 4, j++) g3[j] = 0.299 * d3[i] + 0.587 * d3[i + 1] + 0.114 * d3[i + 2];
+      boxBlur(g3, W3, H3, 1);
+      const E3 = edgeMap(g3, W3, H3), k = s3 / sc;
+      let q3 = q.map(p => ({ x: p.x * s3, y: p.y * s3 }));
+      q3 = snapQuad(q3, E3, W3, H3, Math.ceil(k * 1.5) + 1) || q3;
+      q3 = snapQuad(q3, E3, W3, H3, 2) || q3;
+      q = q3.map(p => ({ x: p.x / s3, y: p.y / s3 }));
+    }
+  } catch (e) { }
+  q = q.map(p => ({ x: Math.max(0, Math.min(src.width, p.x)), y: Math.max(0, Math.min(src.height, p.y)) }));
   q.found = true;
   return q;
+}
+
+// ---- 테두리선 기반 문서 찾기 ----
+function edgeMap(gray, w, h) {
+  const n = w * h, gx = new Float32Array(n), gy = new Float32Array(n), mag = new Float32Array(n);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x;
+    const a = gray[i - w - 1], b = gray[i - w], c = gray[i - w + 1], d = gray[i - 1], f = gray[i + 1], g = gray[i + w - 1], hh = gray[i + w], k = gray[i + w + 1];
+    const X = (c + 2 * f + k) - (a + 2 * d + g), Y = (g + 2 * hh + k) - (a + 2 * b + c);
+    gx[i] = X; gy[i] = Y; mag[i] = Math.hypot(X, Y);
+  }
+  // 상위 7% 세기를 테두리로 간주
+  const hist = new Uint32Array(1024); let mx = 1;
+  for (let i = 0; i < n; i++) if (mag[i] > mx) mx = mag[i];
+  for (let i = 0; i < n; i++) hist[Math.min(1023, (mag[i] / mx * 1023) | 0)]++;
+  let acc = 0, T = mx; for (let b = 1023; b >= 0; b--) { acc += hist[b]; if (acc > n * 0.07) { T = b / 1023 * mx; break; } }
+  return { gx, gy, mag, T: Math.max(T, 40) };
+}
+function houghCandidates(E, w, h) {
+  const { gx, gy, mag, T } = E, NT = 180, D = Math.ceil(Math.hypot(w, h)), NR = 2 * D + 1;
+  const acc = new Float32Array(NT * NR), cs = [], sn = [], VT = Math.max(18, T * 0.35);
+  for (let t = 0; t < NT; t++) { cs.push(Math.cos(t * Math.PI / 180)); sn.push(Math.sin(t * Math.PI / 180)); }
+  for (let y = 2; y < h - 2; y++) for (let x = 2; x < w - 2; x++) {
+    // 겹친 종이처럼 흐린 경계도 표를 받도록 낮은 문턱 + 세기에 따른 가중치
+    const i = y * w + x; if (mag[i] < VT) continue;
+    const td = Math.round(Math.atan2(gy[i], gx[i]) * 180 / Math.PI), wt = Math.min(1, mag[i] / T);
+    for (let dt = -3; dt <= 3; dt++) {
+      const t = ((td + dt) % 180 + 180) % 180, r = Math.round(x * cs[t] + y * sn[t]);
+      acc[t * NR + r + D] += wt;
+    }
+  }
+  // 봉우리(직선) 찾기
+  // 테두리 두께로 흩어진 표를 이웃끼리 모아 짧은 변도 놓치지 않게 함
+  const sm = new Float32Array(NT * NR);
+  for (let t = 0; t < NT; t++) for (let r = 1; r < NR - 1; r++) {
+    let v = 0;
+    for (let dt = -1; dt <= 1; dt++) { const tt = (t + dt + NT) % NT, flip = (t + dt < 0 || t + dt >= NT); const rr = flip ? NR - 1 - r : r; const b = tt * NR + rr; v += acc[b - 1] + acc[b] + acc[b + 1]; }
+    sm[t * NR + r] = v;
+  }
+  acc.set(sm);
+  const minV = Math.min(w, h) * 0.18, peaks = [];
+  for (let t = 0; t < NT; t++) for (let r = 0; r < NR; r++) {
+    const v = acc[t * NR + r]; if (v < minV) continue;
+    let isMax = true;
+    for (let dt = -1; dt <= 1 && isMax; dt++) for (let dr = -3; dr <= 3; dr++) {
+      const tt = t + dt, rr = r + dr; if (tt < 0 || tt >= NT || rr < 0 || rr >= NR || (dt === 0 && dr === 0)) continue;
+      if (acc[tt * NR + rr] > v) { isMax = false; break; }
+    }
+    if (isMax) peaks.push({ t: t * Math.PI / 180, r: r - D, v });
+  }
+  peaks.sort((a, b) => b.v - a.v); peaks.length = Math.min(peaks.length, 200);
+  // 각 직선을 실제 테두리 점들에 다시 맞춰 1픽셀 이하로 정확하게 (가까이 붙은 옆 종이 선과 섞이지 않게)
+  const ex = [], ey = [], ea = [];
+  for (let y = 2; y < h - 2; y++) for (let x = 2; x < w - 2; x++) { const i = y * w + x; if (mag[i] >= VT) { ex.push(x); ey.push(y); ea.push(Math.atan2(gy[i], gx[i])); } }
+  const fitted = [];
+  for (const pk of peaks) {
+    const c = Math.cos(pk.t), s2 = Math.sin(pk.t), xs = [], ys = [];
+    for (let k = 0; k < ex.length; k++) {
+      if (Math.abs(ex[k] * c + ey[k] * s2 - pk.r) > 3) continue;
+      let da = Math.abs(ea[k] - pk.t) % Math.PI; da = Math.min(da, Math.PI - da);
+      if (da > 0.1) continue;
+      xs.push(ex[k]); ys.push(ey[k]);
+    }
+    const L = fitLine(xs, ys); if (!L || L.n < Math.min(w, h) * 0.08) continue;
+    let t = Math.atan2(L.ux, -L.uy), r = L.x * Math.cos(t) + L.y * Math.sin(t);
+    if (t < 0) { t += Math.PI; r = -r; } if (t >= Math.PI) { t -= Math.PI; r = -r; }
+    fitted.push({ t, r, v: pk.v });
+  }
+  const lines = [];
+  for (const pk of fitted) {
+    const dup = lines.some(L => { let dt = Math.abs(L.t - pk.t), rr = pk.r; if (dt > Math.PI / 2) { dt = Math.PI - dt; rr = -rr; } return dt < 1.5 * Math.PI / 180 && Math.abs(L.r - rr) < 3; });
+    if (!dup) lines.push(pk); if (lines.length >= 60) break;
+  }
+  // 같은 방향 두 줄 = 한 쌍(마주보는 변)
+  const angd = (a, b) => { let d = Math.abs(a - b) % Math.PI; return Math.min(d, Math.PI - d); };
+  const pairs = [], minSep = Math.min(w, h) * 0.12;
+  for (let i = 0; i < lines.length; i++) for (let j = i + 1; j < lines.length; j++) {
+    const A = lines[i], B = lines[j]; if (angd(A.t, B.t) > 30 * Math.PI / 180) continue;
+    const ra = Math.cos(A.t - B.t) < 0 ? -A.r : A.r;
+    if (Math.abs(ra - B.r) < minSep) continue;
+    pairs.push({ A, B, t: B.t, v: A.v + B.v });
+  }
+  // 방향별로 고르게 남김 (글자 줄처럼 한 방향 선이 많아도 세로 쌍이 밀려나지 않게)
+  pairs.sort((a, b) => b.v - a.v);
+  { const kept = [], cnt = {};
+    for (const P of pairs) { const bk = Math.round(((P.t % Math.PI) + Math.PI) % Math.PI / (Math.PI / 12)) % 12; cnt[bk] = (cnt[bk] || 0) + 1; if (cnt[bk] <= 30) kept.push(P); if (kept.length >= 150) break; }
+    pairs.length = 0; pairs.push(...kept); }
+  const inter = (L1, L2) => {
+    const a1 = Math.cos(L1.t), b1 = Math.sin(L1.t), a2 = Math.cos(L2.t), b2 = Math.sin(L2.t), det = a1 * b2 - a2 * b1;
+    if (Math.abs(det) < 1e-6) return null; return { x: (L1.r * b2 - L2.r * b1) / det, y: (a1 * L2.r - a2 * L1.r) / det };
+  };
+  const out = [];
+  for (let i = 0; i < pairs.length; i++) for (let j = i + 1; j < pairs.length; j++) {
+    const P = pairs[i], Q = pairs[j];
+    if (angd(P.t, Q.t) < 45 * Math.PI / 180) continue;
+    const c = [inter(P.A, Q.A), inter(P.A, Q.B), inter(P.B, Q.A), inter(P.B, Q.B)];
+    if (c.some(p => !p || p.x < -w * 0.04 || p.y < -h * 0.04 || p.x > w * 1.04 || p.y > h * 1.04)) continue;
+    const q = orderQuad(c); if (polyArea(q) < w * h * 0.06) continue;
+    out.push(q);
+  }
+  return out;
+}
+// 각 변의 양 끝을 조금씩 움직여 보며, 같은 방향 밝기 경계가 가장 길게 이어지는 위치로 변을 붙임
+function snapQuad(q, E, w, h, R) {
+  const { gx, gy, mag, T } = E;
+  const cx = q.reduce((a, p) => a + p.x, 0) / 4, cy = q.reduce((a, p) => a + p.y, 0) / 4;
+  const lines = [], S = 80, step = Math.max(1, R / 7);
+  for (let k = 0; k < 4; k++) {
+    const P = q[k], Q = q[(k + 1) % 4], len = Math.hypot(Q.x - P.x, Q.y - P.y); if (len < 8) return null;
+    let nx = -(Q.y - P.y) / len, ny = (Q.x - P.x) / len;
+    if (((P.x + Q.x) / 2 - cx) * nx + ((P.y + Q.y) / 2 - cy) * ny < 0) { nx = -nx; ny = -ny; }
+    // 이 변의 밝기 방향(안쪽이 밝은지)을 먼저 정함
+    let best = -1, ba = 0, bb = 0;
+    for (const sgn of [1, -1]) for (let a = -R; a <= R; a += step) for (let b = -R; b <= R; b += step) {
+      let cnt = 0;
+      for (let si = 0; si < S; si++) {
+        const t = 0.04 + 0.92 * si / (S - 1), o = a + (b - a) * t;
+        const x = Math.round(P.x + (Q.x - P.x) * t + nx * o), y = Math.round(P.y + (Q.y - P.y) * t + ny * o);
+        if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) continue;
+        const i = y * w + x, m = mag[i]; if (m < T * 0.35) continue;
+        const pr = (gx[i] * nx + gy[i] * ny) * -sgn; // 안쪽이 밝으면 기울기는 안쪽(-n)을 향함
+        if (pr >= 0.85 * m) cnt++;
+      }
+      const v = cnt * (sgn > 0 ? 1 : 0.8) - (Math.abs(a) + Math.abs(b)) * 0.02;
+      if (v > best) { best = v; ba = a; bb = b; }
+    }
+    if (best < S * 0.25) { ba = 0; bb = 0; }
+    const P2 = { x: P.x + nx * ba, y: P.y + ny * ba }, Q2 = { x: Q.x + nx * bb, y: Q.y + ny * bb }, L2 = Math.hypot(Q2.x - P2.x, Q2.y - P2.y);
+    lines.push({ x: P2.x, y: P2.y, ux: (Q2.x - P2.x) / L2, uy: (Q2.y - P2.y) / L2 });
+  }
+  return intersectLines(lines, q, w, h);
+}
+// 후보 4각형 점수: 네 변이 실제 곧은 테두리 위에 놓였는지 + 안쪽이 밝은지 + A4 모양인지
+function scoreQuad(q, E, gray, w, h, TOL = 2) {
+  const { gx, gy, mag, T } = E;
+  const cx = q.reduce((a, p) => a + p.x, 0) / 4, cy = q.reduce((a, p) => a + p.y, 0) / 4;
+  const g = (x, y) => { x = Math.round(x); y = Math.round(y); return x < 0 || y < 0 || x >= w || y >= h ? NaN : gray[y * w + x]; };
+  const sides = [];
+  for (let k = 0; k < 4; k++) {
+    const P = q[k], Q = q[(k + 1) % 4], len = Math.hypot(Q.x - P.x, Q.y - P.y); if (len < 8) return 0;
+    let nx = -(Q.y - P.y) / len, ny = (Q.x - P.x) / len;
+    if (((P.x + Q.x) / 2 - cx) * nx + ((P.y + Q.y) / 2 - cy) * ny < 0) { nx = -nx; ny = -ny; }
+    // 진짜 종이 테두리: 변을 따라 "같은 방향의 밝기 차이"가 꾸준히 이어짐 (글자를 지나가는 가짜 선은 들쭉날쭉)
+    const S = 40; let pos = 0, neg = 0;
+    for (let si = 0; si < S; si++) {
+      const t = 0.06 + 0.88 * si / (S - 1), px = P.x + (Q.x - P.x) * t, py = P.y + (Q.y - P.y) * t;
+      let ok = false, of = 0, bm = 0;
+      for (let o = -TOL; o <= TOL; o++) {
+        const x = Math.round(px + nx * o), y = Math.round(py + ny * o); if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) continue;
+        const i = y * w + x, m = mag[i] * (1 - Math.abs(o) * 0.08);
+        if (m > bm && mag[i] >= T * 0.4 && Math.abs(gx[i] * nx + gy[i] * ny) >= 0.85 * mag[i]) { ok = true; bm = m; of = o; }
+      }
+      if (!ok) continue;
+      const ex = px + nx * of, ey = py + ny * of;
+      let sin = 0, sout = 0, cnt = 0;
+      for (let j = 2; j <= 6; j++) { const a = g(ex - nx * j, ey - ny * j), b = g(ex + nx * j, ey + ny * j); if (isNaN(a) || isNaN(b)) continue; sin += a; sout += b; cnt++; }
+      if (cnt < 3) continue;
+      const c = (sin - sout) / cnt;
+      if (c > 8) pos++; else if (c < -8) neg++;
+    }
+    const f = Math.max(pos, neg) / S;
+    sides.push(f * (pos >= neg ? 1 : 0.6));
+  }
+  if (window.__dbgScore) scoreQuad.last = sides;
+  const mean = sides.reduce((a, b) => a + b, 0) / 4, mn = Math.min(...sides);
+  let sc = 0.5 * mean + 0.5 * mn;
+  const area = polyArea(q) / (w * h);
+  sc *= 0.8 + 0.2 * Math.min(1, area / 0.45);
+  const r = trueAspect(q, w, h);
+  if (r) { const L = Math.max(r, 1 / r); sc *= (L > 1.28 && L < 1.58) ? 1.15 : (L > 1.18 && L < 1.72) ? 1.0 : 0.85; }
+  return sc;
 }
 
 // 직선 맞추기(이상치 제거 반복)
@@ -527,10 +741,12 @@ function warp(src, quad, aspect = 'auto') {
   const S = ctx(src).getImageData(0, 0, sw, sh).data;
   const out = mk(W, H), ox = ctx(out), id = ox.createImageData(W, H), D = id.data;
   let o = 0;
+  // 가장자리를 0.4% 안쪽으로 살짝 다듬어 배경 한 줄이 남지 않게 함
+  const mX = W * 0.004, mY = H * 0.004, kX = (W - 2 * mX) / W, kY = (H - 2 * mY) / H;
   for (let v = 0; v < H; v++) {
-    const vv = v + 0.5;
+    const vv = mY + (v + 0.5) * kY;
     for (let u = 0; u < W; u++, o += 4) {
-      const uu = u + 0.5, den = g * uu + h * vv + 1;
+      const uu = mX + (u + 0.5) * kX, den = g * uu + h * vv + 1;
       let x = (a * uu + b * vv + c) / den - 0.5, y = (d * uu + e * vv + f) / den - 0.5;
       if (x < 0) x = 0; else if (x > sw - 1.001) x = sw - 1.001;
       if (y < 0) y = 0; else if (y > sh - 1.001) y = sh - 1.001;
