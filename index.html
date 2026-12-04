@@ -221,16 +221,27 @@ async function loadImage(file) {
 
 /* ---------------- 작은 배열 필터들 ---------------- */
 function boxBlur(a, w, h, r) {
+  // 움직이는 창 합계로 빠르게 (창이 가장자리에서 잘리면 들어간 칸 수로 평균)
   const t = new Float32Array(a.length);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    let s = 0, n = 0;
-    for (let k = Math.max(0, x - r); k <= Math.min(w - 1, x + r); k++) { s += a[y * w + k]; n++; }
-    t[y * w + x] = s / n;
+  for (let y = 0; y < h; y++) {
+    const o = y * w; let s = 0, n = 0;
+    for (let k = 0; k <= Math.min(w - 1, r); k++) { s += a[o + k]; n++; }
+    for (let x = 0; x < w; x++) {
+      t[o + x] = s / n;
+      const add = x + r + 1, rem = x - r;
+      if (add < w) { s += a[o + add]; n++; }
+      if (rem >= 0) { s -= a[o + rem]; n--; }
+    }
   }
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+  for (let x = 0; x < w; x++) {
     let s = 0, n = 0;
-    for (let k = Math.max(0, y - r); k <= Math.min(h - 1, y + r); k++) { s += t[k * w + x]; n++; }
-    a[y * w + x] = s / n;
+    for (let k = 0; k <= Math.min(h - 1, r); k++) { s += t[k * w + x]; n++; }
+    for (let y = 0; y < h; y++) {
+      a[y * w + x] = s / n;
+      const add = y + r + 1, rem = y - r;
+      if (add < h) { s += t[add * w + x]; n++; }
+      if (rem >= 0) { s -= t[rem * w + x]; n--; }
+    }
   }
 }
 function morph(a, w, h, r, isMax) {
@@ -533,9 +544,11 @@ function scoreQuad(q, E, gray, w, h, TOL = 2) {
     let nx = -(Q.y - P.y) / len, ny = (Q.x - P.x) / len;
     if (((P.x + Q.x) / 2 - cx) * nx + ((P.y + Q.y) / 2 - cy) * ny < 0) { nx = -nx; ny = -ny; }
     // 진짜 종이 테두리: 변을 따라 "같은 방향의 밝기 차이"가 꾸준히 이어짐 (글자를 지나가는 가짜 선은 들쭉날쭉)
-    const S = 40; let pos = 0, neg = 0;
+    const S = 40; let pos = 0, neg = 0, bin = 0, bout = 0, bn = 0;
     for (let si = 0; si < S; si++) {
       const t = 0.06 + 0.88 * si / (S - 1), px = P.x + (Q.x - P.x) * t, py = P.y + (Q.y - P.y) * t;
+      // 변 안쪽 띠 / 바깥쪽 띠 밝기 (종이 안쪽 여백 vs 바깥 바닥)
+      for (let j = 5; j <= 9; j += 2) { const a = g(px - nx * j, py - ny * j), b = g(px + nx * j, py + ny * j); if (!isNaN(a) && !isNaN(b)) { bin += a; bout += b; bn++; } }
       let ok = false, of = 0, bm = 0;
       for (let o = -TOL; o <= TOL; o++) {
         const x = Math.round(px + nx * o), y = Math.round(py + ny * o); if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) continue;
@@ -548,10 +561,14 @@ function scoreQuad(q, E, gray, w, h, TOL = 2) {
       for (let j = 2; j <= 6; j++) { const a = g(ex - nx * j, ey - ny * j), b = g(ex + nx * j, ey + ny * j); if (isNaN(a) || isNaN(b)) continue; sin += a; sout += b; cnt++; }
       if (cnt < 3) continue;
       const c = (sin - sout) / cnt;
-      if (c > 8) pos++; else if (c < -8) neg++;
+      // 진짜 테두리는 '계단'(양쪽이 계속 다른 밝기), 타일 줄눈·글자 줄 같은 '가는 선'은 조금 떨어지면 양쪽이 같아짐
+      let fin = 0, fout = 0, fc = 0;
+      for (let j = 5; j <= 8; j++) { const a = g(ex - nx * j, ey - ny * j), b = g(ex + nx * j, ey + ny * j); if (isNaN(a) || isNaN(b)) continue; fin += a; fout += b; fc++; }
+      const c2 = fc >= 3 ? (fin - fout) / fc : c;
+      if (c > 8 && c2 > 5) pos++; else if (c < -8 && c2 < -5) neg++;
     }
-    const f = Math.max(pos, neg) / S;
-    sides.push(f * (pos >= neg ? 1 : 0.6));
+    const f = Math.max(pos, neg) / S, bd = bn ? Math.abs(bin - bout) / bn : 0;
+    sides.push(f * (pos >= neg ? 1 : 0.6) * (0.75 + 0.25 * Math.min(1, bd / 12)));
   }
   if (window.__dbgScore) scoreQuad.last = sides;
   const mean = sides.reduce((a, b) => a + b, 0) / 4, mn = Math.min(...sides);
@@ -793,8 +810,11 @@ function enhance(src, mode, dark = 2) {
   for (let i = 0; i < n; i++) { const c = C[i] || 1; R[i] /= c; G[i] /= c; B[i] /= c; L[i] /= c; }
   // 종이 칸 판정: 넓은 주변(약 ±12%)의 가장 밝은 값 대비 82% 이상
   const Lmax = L.slice(); morph(Lmax, gw, gh, 10, true); boxBlur(Lmax, gw, gh, 3);
+  // 넓은 어두운 영역(검은 상자·사진) 한가운데는 주변 최댓값도 어두워서 종이로 오인됨 → 전체 종이 밝기 대비 너무 어두운 칸은 제외
+  const Ls = Array.from(L).sort((a, b) => a - b), paperL = Ls[Math.floor(Ls.length * 0.9)], minL = paperL * 0.45;
+  const isPaper = i => L[i] >= 0.82 * Lmax[i] && L[i] >= minL;
   const mask = new Float32Array(n);
-  for (let i = 0; i < n; i++) mask[i] = L[i] >= 0.82 * Lmax[i] ? 1 : 0;
+  for (let i = 0; i < n; i++) mask[i] = isPaper(i) ? 1 : 0;
   // 색이 있는 칸(형광펜, 컬러 로고, 연한 색 배경 등)도 종이가 아님 → 하얗게 지워지지 않고 색이 남음
   const chroma = new Float32Array(n), cs = [];
   for (let i = 0; i < n; i++) { chroma[i] = Math.max(R[i], G[i], B[i]) - Math.min(R[i], G[i], B[i]); if (mask[i]) cs.push(chroma[i]); }
@@ -803,7 +823,7 @@ function enhance(src, mode, dark = 2) {
     const paperChroma = cs[cs.length >> 1]; // 종이 자체의 색감(조명 색 포함)
     let kept = 0;
     for (let i = 0; i < n; i++) if (mask[i] && chroma[i] > paperChroma + 12) mask[i] = 0; else if (mask[i]) kept++;
-    if (kept < 10) for (let i = 0; i < n; i++) mask[i] = L[i] >= 0.82 * Lmax[i] ? 1 : 0; // 전부 컬러면 원래대로
+    if (kept < 10) for (let i = 0; i < n; i++) mask[i] = isPaper(i) ? 1 : 0; // 전부 컬러면 원래대로
   }
   morph(mask, gw, gh, 1, false); // 그림 테두리 칸도 제외(경계 번짐 방지)
   for (const A of [R, G, B]) {
@@ -842,19 +862,54 @@ function enhance(src, mode, dark = 2) {
     const n = j / STEPS * 1.5, x = Math.max(0, Math.min(1, (n - lo) / (hi - lo)));
     LUT[j] = 255 * (mode === 'bw' ? x : Math.pow(x, gamma));
   }
-  const tone = n => LUT[Math.min(STEPS, (n * (STEPS / 1.5)) | 0)];
-  for (let i = 0; i < d.length; i += 4) {
-    const br = bg[i] || 1, bgc = bg[i + 1] || 1, bb = bg[i + 2] || 1;
+  const tone = n => LUT[Math.max(0, Math.min(STEPS, (n * (STEPS / 1.5)) | 0))];
+  // 1) 종이 대비 비율(그림자·조명 색 제거된 값)
+  const N = w * h, Rr = new Float32Array(N), Rg = new Float32Array(N), Rb = new Float32Array(N), Ly = new Float32Array(N);
+  for (let j = 0, i = 0; j < N; j++, i += 4) {
+    Rr[j] = d[i] / (bg[i] || 1); Rg[j] = d[i + 1] / (bg[i + 1] || 1); Rb[j] = d[i + 2] / (bg[i + 2] || 1);
+    Ly[j] = 0.299 * Rr[j] + 0.587 * Rg[j] + 0.114 * Rb[j];
+  }
+  // 2) 글자 또렷하게: 획 굵기 정도 범위의 주변 평균보다 어두운 부분을 더 진하게 (넓은 회색 그림은 거의 그대로)
+  const rad = Math.max(2, Math.round(Math.max(w, h) / 650)), Bl = Ly.slice();
+  boxBlur(Bl, w, h, rad); boxBlur(Bl, w, h, rad);
+  const amt = mode === 'bw' ? 1.0 : 1.1;
+  // 3) 톤 + 종이 잡티 정리
+  for (let j = 0, i = 0; j < N; j++, i += 4) {
+    let dl = (Ly[j] - Bl[j]) * amt; if (dl > 0) dl *= 0.35; // 밝은 쪽 테두리(후광)는 약하게
     if (mode === 'color') {
-      const r = tone(d[i] / br), g = tone(d[i + 1] / bgc), b = tone(d[i + 2] / bb);
-      const l = (r + g + b) / 3, sat = 1.45;
-      d[i] = l + (r - l) * sat; d[i + 1] = l + (g - l) * sat; d[i + 2] = l + (b - l) * sat;
+      let r = tone(Rr[j] + dl), g = tone(Rg[j] + dl), b = tone(Rb[j] + dl);
+      // 채도: 뚜렷한 색은 더 선명하게, 거의 무채색(검정·회색 글자/그림)은 색 끼임 없이 중립으로
+      const l = (r + g + b) / 3, c0 = Math.max(r, g, b) - Math.min(r, g, b);
+      const sat = c0 < 14 ? 0.5 : c0 < 40 ? 0.5 + (c0 - 14) / 26 * 0.95 : 1.45;
+      r = l + (r - l) * sat; g = l + (g - l) * sat; b = l + (b - l) * sat;
+      // 거의 흰 종이에 남은 회색 잡티 → 순백 (색 있는 부분은 그대로)
+      const sp = Math.max(r, g, b) - Math.min(r, g, b);
+      if (l > 222 && sp < 22) { const t = Math.min(1, (l - 222) / 20) * (1 - sp / 22); r += (255 - r) * t; g += (255 - g) * t; b += (255 - b) * t; }
+      d[i] = r; d[i + 1] = g; d[i + 2] = b;
     } else {
-      const lr = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / (0.299 * br + 0.587 * bgc + 0.114 * bb);
-      d[i] = d[i + 1] = d[i + 2] = tone(lr);
+      let v = tone(Ly[j] + dl);
+      if (mode !== 'bw' && v > 222) v += (255 - v) * Math.min(1, (v - 222) / 20);
+      d[i] = d[i + 1] = d[i + 2] = v;
     }
   }
-  if (mode !== 'bw') sharpen(d, w, h, 0.7);
+  if (mode !== 'bw') sharpen(d, w, h, 0.35);
+  // 가장자리 정리: 종이 끝에 걸린 배경(검은 띠·쐐기)이 가장자리에서 시작해 곧 흰 종이로 이어지면 흰색으로 지움
+  //  (가장자리까지 꽉 찬 그림처럼 안쪽으로 길게 이어지는 건 건드리지 않음)
+  {
+    const m = Math.max(4, Math.round(Math.max(w, h) * 0.015)), L2 = i => 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const clean = (len, at, depth) => {
+      for (let t = 0; t < len; t++) {
+        if (L2(at(t, 0)) >= 200) continue;
+        let k = 0; while (k < m && L2(at(t, k)) < 235) k++;
+        if (k >= m) continue;
+        for (let j = 0; j < k + 1; j++) { const i = at(t, j); d[i] = d[i + 1] = d[i + 2] = 255; }
+      }
+    };
+    clean(w, (t, k) => (k * w + t) * 4);             // 위
+    clean(w, (t, k) => ((h - 1 - k) * w + t) * 4);   // 아래
+    clean(h, (t, k) => (t * w + k) * 4);             // 왼쪽
+    clean(h, (t, k) => (t * w + w - 1 - k) * 4);     // 오른쪽
+  }
   ox.putImageData(id, 0, 0);
   return out;
 }
@@ -887,7 +942,9 @@ function rotateCanvas(c, deg) {
 
 function renderOut(page) {
   if (page.dark === undefined) page.dark = defaultDark;
+  if (!page.warped) page.warped = warp(page.src, page.quad, page.aspect || 'auto');
   page.out = rotateCanvas(enhance(page.warped, page.filter, page.dark), page.rot);
+  page._outBlob = null; scheduleSave();
   const s = Math.min(1, 360 / Math.max(page.out.width, page.out.height));
   const t = mk(Math.round(page.out.width * s), Math.round(page.out.height * s));
   const tx = t.getContext('2d'); tx.imageSmoothingQuality = 'high'; tx.drawImage(page.out, 0, 0, t.width, t.height);
@@ -897,6 +954,7 @@ function processPage(page) { page.warped = warp(page.src, page.quad, page.aspect
 
 /* ---------------- 화면: 홈 ---------------- */
 function renderHome() {
+  scheduleSave();
   const g = $('#pages'); g.innerHTML = '';
   $('#empty').hidden = pages.length > 0;
   $('#pdfBtn').disabled = !pages.length;
@@ -1051,7 +1109,7 @@ $('#cropRotate').onclick = () => {
   const H = cur.src.height; cur.src = rotateCanvas(cur.src, 90);
   cur.quad = orderQuad(cur.quad.map(p => ({ x: H - p.y, y: p.x }))); drawCrop();
 };
-$('#cropCancel').onclick = () => { if (cur.page.warped) openEdit(cur.page, cur.isNew); else renderHome(); };
+$('#cropCancel').onclick = () => { if (cur.page.out) openEdit(cur.page, cur.isNew); else renderHome(); };
 $('#cropOk').onclick = async () => {
   const page = cur.page, isNew = cur.isNew;
   if (polyArea(cur.quad) < 100) { notice('영역이 너무 작습니다.'); return; }
@@ -1157,13 +1215,17 @@ function pdfName() {
   return `스캔_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`;
 }
 /* ---------------- 5) 보관함 (휴대폰 안 IndexedDB에 저장) ---------------- */
-const DB_NAME = 'my-scanner', STORE = 'pdfs';
+const DB_NAME = 'my-scanner', STORE = 'pdfs', DRAFT = 'draft';
 let dbp = null;
 function openDB() {
   if (!dbp) dbp = new Promise((res, rej) => {
     let r;
-    try { r = indexedDB.open(DB_NAME, 1); } catch (e) { rej(e); return; }
-    r.onupgradeneeded = () => r.result.createObjectStore(STORE, { keyPath: 'id', autoIncrement: true });
+    try { r = indexedDB.open(DB_NAME, 2); } catch (e) { rej(e); return; }
+    r.onupgradeneeded = () => {
+      const db = r.result;
+      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'id', autoIncrement: true });
+      if (!db.objectStoreNames.contains(DRAFT)) db.createObjectStore(DRAFT, { keyPath: 'id' });
+    };
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   });
   return dbp;
@@ -1180,6 +1242,66 @@ const dbAll = () => dbDo('readonly', st => st.getAll());
 const dbGet = id => dbDo('readonly', st => st.get(id));
 const dbPut = rec => dbDo('readwrite', st => st.put(rec));
 const dbDel = id => dbDo('readwrite', st => st.delete(id));
+
+/* 작업 중인 페이지 자동 보관: 앱을 나갔다 와도(휴대폰이 앱을 정리해도) 그대로 이어서 */
+let saveTimer = null, saveChain = Promise.resolve(), restoring = false;
+const toBlob = (c, q) => new Promise(r => c.toBlob(r, 'image/jpeg', q));
+function draftList() {
+  const list = pages.slice();
+  if (cur && cur.isNew && cur.page && !list.includes(cur.page) && (!$('#crop').hidden || !$('#edit').hidden)) list.push(cur.page);
+  return list;
+}
+function scheduleSave(now) {
+  if (restoring) return;
+  clearTimeout(saveTimer);
+  const run = () => { saveChain = saveChain.then(saveDraft).catch(() => { }); return saveChain; };
+  if (now) return run();
+  saveTimer = setTimeout(run, 600);
+}
+async function saveDraft() {
+  const list = draftList(), recs = [];
+  for (let i = 0; i < list.length; i++) {
+    const p = list[i];
+    if (!p.id) p.id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    if (!p._srcBlob) p._srcBlob = await toBlob(p.src, 0.92);
+    if (p.out && !p._outBlob) p._outBlob = await toBlob(p.out, 0.9);
+    recs.push({ id: p.id, order: i, src: p._srcBlob, out: p.out ? p._outBlob : null, thumb: p.thumb || null,
+      quad: p.quad.map(q => ({ x: q.x, y: q.y })), found: !!p.quad.found, filter: p.filter, rot: p.rot || 0, dark: p.dark, aspect: p.aspect || 'auto' });
+  }
+  const db = await openDB();
+  await new Promise((res, rej) => {
+    const tx = db.transaction(DRAFT, 'readwrite'), st = tx.objectStore(DRAFT);
+    st.clear(); for (const r of recs) st.put(r);
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error);
+  });
+}
+async function blobCanvas(b) {
+  const img = await createImageBitmap(b), c = mk(img.width, img.height);
+  c.getContext('2d').drawImage(img, 0, 0); return c;
+}
+async function restoreDraft() {
+  let recs = [];
+  try { const db = await openDB(); recs = await new Promise((res, rej) => { const q = db.transaction(DRAFT, 'readonly').objectStore(DRAFT).getAll(); q.onsuccess = () => res(q.result || []); q.onerror = () => rej(q.error); }); }
+  catch (e) { return 0; }
+  if (!recs.length) return 0;
+  recs.sort((a, b) => a.order - b.order);
+  restoring = true;
+  busy(true, '작업하던 페이지 불러오는 중…'); await tick();
+  try {
+    for (const r of recs) {
+      try {
+        const quad = r.quad.map(q => ({ ...q })); quad.found = r.found;
+        const page = { id: r.id, src: await blobCanvas(r.src), quad, filter: r.filter, rot: r.rot, dark: r.dark, aspect: r.aspect, _srcBlob: r.src };
+        if (r.out) { page.out = await blobCanvas(r.out); page._outBlob = r.out; page.thumb = r.thumb; page.warped = null; }
+        else processPage(page);
+        pages.push(page);
+      } catch (e) { }
+    }
+  } finally { restoring = false; busy(false); }
+  return pages.length;
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') scheduleSave(true); });
+window.addEventListener('pagehide', () => scheduleSave(true));
 
 function cleanName(v) {
   v = String(v || '').replace(/\.pdf$/i, '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -1346,7 +1468,11 @@ const ask = (msg, okText = '삭제', cancel = true, cancelText = '취소') => di
 const notice = msg => dialog(msg, '확인', null);
 const askText = (msg, value, okText = '확인') => dialog(msg, okText, '취소', value);
 
-renderHome(); refreshLibCount();
+(async () => {
+  const n = await restoreDraft();
+  renderHome(); refreshLibCount();
+  if (n) notice(`앱을 나가기 전에 작업하던 ${n}페이지를 그대로 불러왔어요.`);
+})();
 </script>
 </body>
 </html>
